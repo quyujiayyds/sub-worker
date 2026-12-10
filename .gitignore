@@ -9,3 +9,5 @@ dist/
 
 .secrets.txt
 .wrangler.deploy.toml
+
+.deploy-token

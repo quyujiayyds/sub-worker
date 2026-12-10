@@ -1,25 +1,12 @@
-# 改成你自己的 Worker 名称
 name = "sub-worker"
-
-# 需要设置的 Secrets（wrangler secret put NAME）：
-#   ADMIN_TOKEN   管理密钥（WebUI / 管理接口）
-#   READ_TOKEN    订阅读取密钥
-#   REPORT_TOKEN  可选：全局上报密钥
-#   TOKEN         可选：旧版共享密钥（兼容期），迁移完删掉并把 ALLOW_LEGACY_TOKEN 设为 "0"
-# 可选变量：ALLOW_LEGACY_TOKEN = "0"  彻底禁用旧 TOKEN
-# API v2 默认关闭，显式配置 [vars] ENABLE_V2 = "1" 开启，且必须有独立 ADMIN_TOKEN
-# 远程来源额外需要 SOURCE_ALLOWED_HOSTS = "feeds.example.com"（精确主机名，逗号分隔）
-# 可选独立 KV 绑定 SUB_STORE_DATA；缺省在 SUBS 中使用 sw2:*，详见 UPGRADE-v2.1.0.md
 main = "src/index.js"
 compatibility_date = "2026-10-21"
-workers_dev = true
+workers_dev = false
 
-# 想绑定自己的域名时取消注释并改成你的域名（该 zone 必须已接入 Cloudflare）：
-# routes = [
-#   { pattern = "sub.example.com", custom_domain = true }
-# ]
+routes = [
+  { pattern = "sub.qusiqi.eu.org", custom_domain = true }
+]
 
 [[kv_namespaces]]
 binding = "SUBS"
-# 运行 `wrangler kv namespace create SUBS` 后，把输出的 id 填到这里
-id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+id = "e06f5b7144bc4e4ebf55253a6f23b4b9"

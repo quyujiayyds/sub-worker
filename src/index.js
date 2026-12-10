@@ -1820,6 +1820,94 @@ html[data-theme="dark"] .proto[data-p="OTTER"]{color:#c4b5fd}
 </body>
 </html>`;
 
+const BLOG_CSS = "body{margin:0;font:16px/1.75 system-ui,-apple-system,'Segoe UI',Roboto,'Microsoft YaHei',sans-serif;color:#24292f;background:#fff}a{color:#2563eb;text-decoration:none}a:hover{text-decoration:underline}.site{max-width:760px;margin:0 auto;padding:0 20px}header.site-h{border-bottom:1px solid #e5e7eb;padding:26px 0 14px;margin-bottom:8px}.site-name{font-size:24px;font-weight:700;color:#111827}.site-desc{color:#6b7280;font-size:14px;margin-top:4px}nav.site-n{margin-top:10px;font-size:14px}nav.site-n a{margin-right:16px;color:#374151}.post{padding:20px 0;border-bottom:1px solid #f0f1f3}.post h2{font-size:19px;margin:0 0 6px}.post h2 a{color:#111827}.post time{color:#9ca3af;font-size:13px}.post p{color:#4b5563;margin:8px 0 0}footer.site-f{color:#9ca3af;font-size:13px;padding:26px 0 40px}.login-box{max-width:380px;margin:60px auto;padding:28px;border:1px solid #e5e7eb;border-radius:12px}.login-box h1{font-size:20px;margin:0 0 16px}.login-box input{width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid #d1d5db;border-radius:8px;font-size:15px;margin-bottom:12px}.login-box button{width:100%;padding:10px;border:0;border-radius:8px;background:#2563eb;color:#fff;font-size:15px;cursor:pointer}.err{color:#dc2626;font-size:14px;margin-bottom:10px}";
+
+const HOME_HTML = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>随记 · 技术笔记</title>
+<style>${BLOG_CSS}</style>
+</head>
+<body>
+<div class="site">
+<header class="site-h">
+<div class="site-name">随记</div>
+<div class="site-desc">记录折腾过的东西，免得下次又从头踩坑。</div>
+<nav class="site-n"><a href="/">首页</a><a href="/">归档</a><a href="/">关于</a></nav>
+</header>
+<main>
+<article class="post"><h2><a href="/">Docker Compose 部署备忘</a></h2><time>2026-10-28</time><p>把几个常用服务的 compose 文件整理到一起，顺手记一下 volume 权限和日志轮转的坑。</p></article>
+<article class="post"><h2><a href="/">Linux 常用小命令速查</a></h2><time>2026-10-17</time><p>du、journalctl、ss、tcpdump 几个命令的参数老记不住，索性汇总成一页。</p></article>
+<article class="post"><h2><a href="/">家庭网络整理记录</a></h2><time>2026-09-30</time><p>换了路由器之后重新规划了内网网段和 DHCP 保留地址，记录一下拓扑和设置。</p></article>
+<article class="post"><h2><a href="/">一个简单的自动备份脚本</a></h2><time>2026-09-12</time><p>用 tar 加 cron 做增量备份，保留最近七份，跑了两个月暂时没出问题。</p></article>
+<article class="post"><h2><a href="/">Vim 配置又双叒重装了</a></h2><time>2026-08-26</time><p>换机器之后重新配了一遍 vimrc，这次把插件砍到只剩三个，打开速度快多了。</p></article>
+</main>
+<footer class="site-f">© 2026 随记 · <a href="/ui">登录</a></footer>
+</div>
+</body>
+</html>`;
+
+const LOGIN_HTML = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>登录 · 随记</title>
+<style>${BLOG_CSS}</style>
+</head>
+<body>
+<div class="site">
+<div class="login-box">
+<h1>管理员登录</h1>
+<!--ERR-->
+<form method="post" action="/ui/login">
+<input type="password" name="password" placeholder="密码" autocomplete="current-password" required>
+<button type="submit">登录</button>
+</form>
+</div>
+</div>
+</body>
+</html>`;
+
+const NOTFOUND_HTML = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>页面不存在 · 随记</title>
+<style>${BLOG_CSS}</style>
+</head>
+<body>
+<div class="site">
+<header class="site-h"><div class="site-name">随记</div><nav class="site-n"><a href="/">首页</a></nav></header>
+<main><p style="padding:30px 0">这篇内容不存在，可能已经被删除或移动了。<a href="/">返回首页</a></p></main>
+<footer class="site-f">© 2026 随记</footer>
+</div>
+</body>
+</html>`;
+
+function page(text, status = 200, extraHeaders = {}) {
+  return new Response(text, { status, headers: { ...corsHeaders(), "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'", "referrer-policy": "no-referrer", "x-frame-options": "DENY", ...extraHeaders } });
+}
+function redirect(location, extraHeaders = {}) {
+  return new Response(null, { status: 302, headers: { location, ...extraHeaders } });
+}
+function uiPassword(env) { return (env && env.UI_PASSWORD) || ""; }
+async function sessionValue(env) { return sha256Hex((adminTokens(env)[0] || "") + ":" + uiPassword(env) + ":sw-session"); }
+async function hasSession(request, env) {
+  if (!uiPassword(env)) return false;
+  const cookie = request.headers.get("cookie") || "";
+  const m = cookie.match(/(?:^|;\s*)sw_session=([0-9a-f]{64})/);
+  return m ? checkToken(m[1], await sessionValue(env)) : false;
+}
+function seededUi(env) {
+  const token = adminTokens(env)[0] || "";
+  const seed = "<script>try{sessionStorage.setItem(\"sw_admin_token\"," + JSON.stringify(token) + ")}catch(e){}</script>";
+  return html(UI_HTML.replace("<script>", seed + "<script>"));
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -1856,32 +1944,23 @@ export default {
     }
 
     if (request.method === "GET" && path === "/") {
-      return json({
-        name: "sub-worker",
-        version: VERSION,
-        subscription_base: baseUrl(request),
-        formats: ["base64", "clash", "singbox", "links"],
-        ui: "/ui",
-        roles: ["admin", "read", "report(per-machine)"],
-        endpoints: [
-          "POST /api/v1/report/:machine",
-          "DELETE /api/v1/report/:machine",
-          "GET /api/v1/capabilities",
-          "GET /sub/:machine/:token",
-          "GET /sub/all/:token",
-          "GET /sub/:token",
-          "GET/POST /api/v1/machines/:machine",
-          "DELETE /api/v1/machines/:machine",
-          "POST /api/v1/machines/:machine/reset",
-          "POST/DELETE /api/v1/machines/:machine/token",
-          "GET/PUT /api/v1/nodes/:machine",
-          "GET/PUT /api/v1/machines/order",
-          "GET /api/v1/machines",
-          "GET /api/v1/settings",
-          "GET /ui",
-          "GET /health",
-        ],
-      });
+      return page(HOME_HTML);
+    }
+
+    // 管理 UI：密码门（UI_PASSWORD）+ 会话 cookie；通过后注入管理密钥免二次输入。
+    if (path === "/ui/login" && request.method === "POST") {
+      if (!uiPassword(env)) return redirect("/ui");
+      const form = await request.formData().catch(() => null);
+      const pw = form ? String(form.get("password") || "") : "";
+      if (pw && checkToken(pw, uiPassword(env))) {
+        const value = await sessionValue(env);
+        return redirect("/ui", { "set-cookie": "sw_session=" + value + "; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=2592000" });
+      }
+      return page(LOGIN_HTML.replace("<!--ERR-->", '<div class="err">密码不正确</div>'), 401);
+    }
+
+    if (path === "/ui/logout" && request.method === "GET") {
+      return redirect("/", { "set-cookie": "sw_session=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0" });
     }
 
     // 管理 UI：不再把凭据放进 URL（SW-05）；旧的 /ui/:token 仍兼容，但要求是管理密钥。
@@ -1889,7 +1968,9 @@ export default {
       const m = path.match(/^\/ui\/([^/]+)$/);
       if (m && !anyTokenMatch(decodeURIComponent(m[1]), adminTokens(env))) return unauthorized();
       if (!adminTokens(env).length) return missingConfig("ADMIN_TOKEN");
-      return html(UI_HTML);
+      const session = await hasSession(request, env);
+      if (uiPassword(env) && !session) return page(LOGIN_HTML);
+      return (session || m) ? seededUi(env) : html(UI_HTML);
     }
 
     if (path === "/api/v1/capabilities") {
@@ -1989,6 +2070,7 @@ export default {
       return getAll(env, decodeURIComponent(m[1]), request);
     }
 
+    if (request.method === "GET" && !path.startsWith("/api/") && !path.startsWith("/sub/")) return page(NOTFOUND_HTML, 404);
     return json({ ok: false, error: "not found" }, 404);
   },
 };
