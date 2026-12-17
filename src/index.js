@@ -1,7 +1,7 @@
 import { handleV2 } from "./v2.js";
 
 /**
- * sub-worker v2.3.2
+ * sub-worker v2.3.4
  *
  * 固定订阅入口 + 多机器自动上报 + WebUI 机器/节点管理 + 客户端格式适配
  *
@@ -24,7 +24,7 @@ import { handleV2 } from "./v2.js";
  * WebUI：GET /ui
  */
 
-const VERSION = "2.3.2";
+const VERSION = "2.3.4";
 const MAX_BODY = 512 * 1024;
 const MAX_NODES = 500;
 const MAX_LINK = 8192;
@@ -32,11 +32,11 @@ const MACHINE_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
 const B64_CHUNK = 0x6000; // 24576 bytes: multiple of 3 & stack-safe for apply()
+const EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const LINK_PARSE_CACHE = new Map();
 const LINK_PARSE_CACHE_MAX = 2048;
 const LINK_PARSE_CACHE_CHARS_MAX = 512 * 1024;
 let linkParseCacheChars = 0;
-const HAS_OWN = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
 const OTTER_LINK_RE = /^otter:\/\//i;
 const VMESS_LINK_RE = /^vmess:\/\//i;
 const URI_LINK_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
@@ -347,7 +347,7 @@ html[data-theme="dark"] .proto[data-p="OTTER"]{color:#c4b5fd}
     <div class="brand">
       <span class="logo"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="5" r="2.2"/><circle cx="5" cy="19" r="2.2"/><circle cx="19" cy="19" r="2.2"/><path d="M12 7.2v4.2M10.3 13.1l-3.5 3.5M13.7 13.1l3.5 3.5"/></svg></span>
       <span class="btitle">sub-worker</span>
-      <span class="ver" id="version">v2.3.2</span>
+      <span class="ver" id="version">v2.3.4</span>
     </div>
     <div class="stats">
       <span class="pill"><b id="stat-machines">0</b> 机器</span>
@@ -1223,7 +1223,7 @@ html[data-theme="dark"] .proto[data-p="OTTER"]{color:#c4b5fd}
             ok: "覆盖保存",
             danger: true
           }).then(function (yes) {
-            if (yes) saveNodes(true);
+            if (yes && state.current === name) saveNodes(true);
             else toast("已取消，可点“刷新”载入最新配置", "err");
           });
           return;
@@ -1908,8 +1908,7 @@ function seededUi(env) {
   return html(UI_HTML.replace("<script>", seed + "<script>"));
 }
 
-export default {
-  async fetch(request, env) {
+async function handleRequest(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
     try { decodeURIComponent(path); }
@@ -1923,7 +1922,7 @@ export default {
         checkToken,
         readLimitedText,
         normalizeNodes,
-        machineNodes: (env, machine) => nodesOf(env, machine, { repairEmpty: false, includeIds: false }),
+        machineNodes: async (env, machine) => subscriptionNodes(await loadMachineState(env, machine, { repairEmpty: false })),
         sha256Hex,
         namedLink,
         subResponse,
@@ -2072,6 +2071,24 @@ export default {
 
     if (request.method === "GET" && !path.startsWith("/api/") && !path.startsWith("/sub/")) return page(NOTFOUND_HTML, 404);
     return json({ ok: false, error: "not found" }, 404);
+}
+
+export default {
+  async fetch(request, env) {
+    try {
+      return await handleRequest(request, env);
+    } catch (error) {
+      // Binding outages and malformed stored records must not leak stack traces,
+      // credentials or request URLs through the runtime error page.
+      console.error("unhandled request error", error && error.message ? error.message : String(error));
+      try {
+        return new Response(JSON.stringify({ ok: false, error: "internal_error" }), {
+          status: 500,
+          headers: { ...corsHeaders(), "content-type": "application/json; charset=utf-8", "cache-control": "no-store, max-age=0" },
+        });
+      }
+      catch { return new Response("internal error", { status: 500 }); }
+    }
   },
 };
 
@@ -2101,10 +2118,9 @@ async function reportAllowed(env, request, machine) {
   const token = bearerOf(request);
   if (!token) return false;
   // 管理员是读取/上报权限的超集，便于 WebUI 与运维直接补报。
-  if (isAdmin(request, env)) return true;
-  // 静态全局/旧密钥无需查 KV，先比对可省下无谓的 KV 读取。
+  if (anyTokenMatch(token, adminTokens(env))) return true;
+  // 静态全局上报密钥无需查 KV，先比对可省下无谓的 KV 读取。
   if (env.REPORT_TOKEN && checkToken(token, env.REPORT_TOKEN)) return true;
-  if (legacyAllowed(env) && env.TOKEN && checkToken(token, env.TOKEN)) return true;
   const hash = await env.SUBS.get(`tokenhash:${machine}`);
   if (hash && checkToken(await sha256Hex(token), hash)) return true;
   return false;
@@ -2179,7 +2195,10 @@ async function loadMachineIndex(env, options = {}) {
       if (MACHINE_RE.test(name)) token.add(name);
     }
   }
-  return { order, names: [...names], report, manual, sub, token };
+  const rank = new Map(order.map((machine, index) => [machine, index]));
+  for (const machine of names) if (!rank.has(machine)) rank.set(machine, order.length + defaultMachineRank(machine));
+  const sorted = [...names].sort((left, right) => rank.get(left) - rank.get(right) || left.localeCompare(right));
+  return { order, names: sorted, report, manual, sub, token };
 }
 
 function legacyFromSub(machine, legacy) {
@@ -2202,40 +2221,53 @@ function legacyManualOf(rep, machine) {
   return { machine, nodes, updated_at: rep.updated_at };
 }
 
-async function loadReport(env, machine, preloaded) {
-  const pre = preloaded || {};
-  const rec = HAS_OWN(pre, "report") ? pre.report : await env.SUBS.get(`report:${machine}`, { type: "json" });
-  if (rec) return rec;
-  const legacy = HAS_OWN(pre, "sub") ? pre.sub : await env.SUBS.get(`sub:${machine}`, { type: "json" });
-  return legacyFromSub(machine, legacy);
+async function loadReport(env, machine, index) {
+  if (!index || index.report.has(machine)) {
+    const report = await env.SUBS.get(`report:${machine}`, { type: "json" });
+    if (report) return report;
+  }
+  if (index && !index.sub.has(machine)) return null;
+  return legacyFromSub(machine, await env.SUBS.get(`sub:${machine}`, { type: "json" }));
 }
 
-async function loadReportWithIndex(env, machine, index) {
-  let rec = null;
-  if (index.report.has(machine)) {
-    rec = await env.SUBS.get(`report:${machine}`, { type: "json" });
+async function loadMachineState(env, machine, { index, withReport = false, repairEmpty = true } = {}) {
+  const key = `manual:${machine}`;
+  let manual = null;
+  let rep;
+  if (!index || index.manual.has(machine)) {
+    const pending = env.SUBS.get(key, { type: "json" });
+    if (withReport) [manual, rep] = await Promise.all([pending, loadReport(env, machine, index)]);
+    else manual = await pending;
+    if (!Array.isArray(manual?.nodes)) manual = null;
+    else if (!manual.nodes.length) {
+      if (repairEmpty) await env.SUBS.delete(key);
+      manual = null;
+    }
   }
-  if (rec) return rec;
-  if (index.sub.has(machine)) {
+  if (rep === undefined && (withReport || !manual)) rep = await loadReport(env, machine, index);
+  manual ??= legacyManualOf(rep, machine);
+  return { machine, manual, rep, updatedAt: manual?.updated_at || rep?.updated_at || "" };
+}
+
+async function preserveReportManual(env, machine, previous, rawManual) {
+  const hasNodes = Array.isArray(rawManual?.nodes);
+  if (hasNodes && rawManual.nodes.length) return rawManual;
+  if (!previous) {
     const legacy = await env.SUBS.get(`sub:${machine}`, { type: "json" });
-    return legacyFromSub(machine, legacy);
+    const manual = legacyManualOf(legacyFromSub(machine, legacy), machine);
+    if (manual) {
+      await env.SUBS.put(`manual:${machine}`, JSON.stringify(manual));
+      return manual;
+    }
   }
+  if (hasNodes) await env.SUBS.delete(`manual:${machine}`);
   return null;
 }
 
-async function loadManual(env, machine, { repairEmpty = true, preloaded } = {}) {
-  const pre = preloaded || {};
-  const rec = HAS_OWN(pre, "manual") ? pre.manual : await env.SUBS.get(`manual:${machine}`, { type: "json" });
-  if (rec && Array.isArray(rec.nodes)) {
-    // 空的手工覆盖没有任何内容，却会挡住自动上报（manual 优先），直接清掉让它回到上报数据。
-    if (rec.nodes.length === 0) {
-      if (repairEmpty) await env.SUBS.delete(`manual:${machine}`);
-      return null;
-    }
-    return rec;
-  }
-  const legacy = await loadReport(env, machine, pre);
-  return legacyManualOf(legacy, machine);
+async function currentNodeVersion(env, machine) {
+  const manual = await env.SUBS.get(`manual:${machine}`, { type: "json" });
+  if (Array.isArray(manual?.nodes) && manual.nodes.length && manual.updated_at) return manual.updated_at;
+  return (await loadReport(env, machine))?.updated_at || "";
 }
 
 function nodesFromManualRecord(manual) {
@@ -2246,34 +2278,22 @@ function nodesFromManualRecord(manual) {
   return out;
 }
 
-function normalizeLinksNoIds(links) {
+function nodesFromReportRecord(rep) {
+  if (!rep?.content) return [];
   const out = [];
   const seen = new Set();
-  for (const raw of links) {
-    const link = String(raw || "").trim();
+  for (const raw of decodeSafe(rep.content).split(/\r?\n/)) {
+    const link = raw.trim();
     if (!link || seen.has(link)) continue;
     const parsed = cachedParseLink(link);
     if (!parsed) continue;
     seen.add(link);
-    out.push({ name: parsed.name, link, protocol: parsed.kind, order: out.length });
+    const node = { name: parsed.name, link, protocol: parsed.kind, order: out.length };
+    node._sort = protocolRankParsed(parsed, node);
+    out.push(node);
   }
-  return out;
-}
-
-function sortReportNodes(nodes) {
-  const length = nodes.length;
-  if (!length) return nodes;
-  const ranks = new Array(length);
-  for (let i = 0; i < length; i += 1) {
-    ranks[i] = protocolRankParsed(cachedParseLink(nodes[i].link), nodes[i]);
-  }
-  const indexes = new Array(length);
-  for (let i = 0; i < length; i += 1) indexes[i] = i;
-  indexes.sort((ia, ib) => ranks[ia] - ranks[ib]
-    || (Number(nodes[ia].order) || 0) - (Number(nodes[ib].order) || 0)
-    || String(nodes[ia].name).localeCompare(String(nodes[ib].name)));
-  const out = new Array(length);
-  for (let i = 0; i < length; i += 1) out[i] = { ...nodes[indexes[i]], _sort: i };
+  out.sort((left, right) => left._sort - right._sort);
+  for (let index = 0; index < out.length; index += 1) out[index]._sort = index;
   return out;
 }
 
@@ -2303,15 +2323,10 @@ function nameOtterNodesForMachine(nodes, machine) {
   });
 }
 
-function nodesFromReportRecord(rep) {
-  if (!rep) return [];
-  return sortReportNodes(normalizeLinksNoIds(splitLinks(decodeSafe(rep.content))));
-}
-
 async function nodesFromReportRecordWithIds(rep) {
-  if (!rep) return [];
-  const nodes = await normalizeNodes(splitLinks(decodeSafe(rep.content)), [], undefined, { includeIds: true });
-  return sortReportNodes(nodes);
+  const nodes = nodesFromReportRecord(rep);
+  await assignNodeIds(nodes);
+  return nodes;
 }
 
 function countValidUniqueLinks(links) {
@@ -2332,19 +2347,8 @@ function countReportNodes(rep) {
   return countValidUniqueLinks(splitLinks(decodeSafe(rep.content)));
 }
 
-async function nodesOf(env, machine, options = {}) {
-  const pre = options.preloaded || {};
-  const rawManual = HAS_OWN(options, "manualRecord") ? options.manualRecord
-    : HAS_OWN(pre, "manual") ? pre.manual : await env.SUBS.get(`manual:${machine}`, { type: "json" });
-  if (rawManual && Array.isArray(rawManual.nodes)) {
-    if (rawManual.nodes.length) return nameOtterNodesForMachine(nodesFromManualRecord(rawManual), machine);
-    if (options.repairEmpty !== false) await env.SUBS.delete(`manual:${machine}`);
-  }
-  // Fetch the automatic/legacy snapshot only once, including legacy manual fallback.
-  const rep = HAS_OWN(options, "reportRecord") ? options.reportRecord : await loadReport(env, machine, pre);
-  const manual = legacyManualOf(rep, machine);
-  const nodes = manual ? nodesFromManualRecord(manual)
-    : options.includeIds === false ? nodesFromReportRecord(rep) : await nodesFromReportRecordWithIds(rep);
+function subscriptionNodes({ machine, manual, rep }) {
+  const nodes = manual ? nodesFromManualRecord(manual) : nodesFromReportRecord(rep);
   return nameOtterNodesForMachine(nodes, machine);
 }
 
@@ -2372,20 +2376,7 @@ async function report(request, env, machine) {
     env.SUBS.get(`manual:${machine}`, { type: "json" }),
   ]);
 
-  let manual = null;
-  if (rawManual && Array.isArray(rawManual.nodes)) {
-    if (rawManual.nodes.length === 0) {
-      await env.SUBS.delete(`manual:${machine}`);
-    } else {
-      manual = rawManual;
-    }
-  } else if (!old) {
-    const sub = await env.SUBS.get(`sub:${machine}`, { type: "json" });
-    manual = legacyManualOf(legacyFromSub(machine, sub), machine);
-    // Publishing the first report suppresses sub:* fallback. Preserve a legacy
-    // manual override first, just as explicit clear does, so it is not lost.
-    if (manual) await env.SUBS.put(`manual:${machine}`, JSON.stringify(manual));
-  }
+  const manual = await preserveReportManual(env, machine, old, rawManual);
 
   if (old && old.hash === hash) {
     return json({ ok: true, changed: false, machine, bytes: content.length, hash, manual: Boolean(manual), updated_at: old.updated_at });
@@ -2404,15 +2395,9 @@ async function clearReport(request, env, machine) {
     env.SUBS.get("report:" + machine, { type: "json" }),
     env.SUBS.get("manual:" + machine, { type: "json" }),
   ]);
-  let manual = rawManual && Array.isArray(rawManual.nodes) ? (rawManual.nodes.length ? rawManual : null) : null;
-  // Preserve legacy manual content before publishing an empty automatic snapshot.
-  if (!old && !(rawManual && Array.isArray(rawManual.nodes))) {
-    const legacy = await env.SUBS.get("sub:" + machine, { type: "json" });
-    manual = legacyManualOf(legacyFromSub(machine, legacy), machine);
-    if (manual) await env.SUBS.put("manual:" + machine, JSON.stringify(manual));
-  }
+  const manual = await preserveReportManual(env, machine, old, rawManual);
   const changed = !old || old.content !== "";
-  const hash = await sha256Hex("");
+  const hash = EMPTY_SHA256;
   const updatedAt = changed ? new Date().toISOString() : old.updated_at;
   if (changed) {
     // A tombstone prevents fallback to old sub:<machine> data. No token/manual/order is deleted.
@@ -2422,39 +2407,14 @@ async function clearReport(request, env, machine) {
 }
 
 async function getOne(env, machine, token, request) {
-  if (!readTokens(env).length) return missingConfig("READ_TOKEN");
-  if (!isReaderToken(token, env)) return unauthorized();
+  const tokens = readTokens(env);
+  if (!tokens.length) return missingConfig("READ_TOKEN");
+  if (!anyTokenMatch(token, tokens)) return unauthorized();
   if (!MACHINE_RE.test(machine)) return json({ ok: false, error: "invalid machine name" }, 400);
 
-  const manualKey = `manual:${machine}`;
-  const rawManual = await env.SUBS.get(manualKey, { type: "json" });
-  let firstManual = null;
-  let manualEmpty = false;
-  if (rawManual && Array.isArray(rawManual.nodes)) {
-    if (rawManual.nodes.length === 0) {
-      manualEmpty = true;
-      await env.SUBS.delete(manualKey);
-    } else {
-      firstManual = rawManual;
-    }
-  }
-
-  let rep = null;
-  if (!firstManual) {
-    rep = await loadReport(env, machine);
-    if (!manualEmpty && !(rawManual && Array.isArray(rawManual.nodes))) {
-      firstManual = legacyManualOf(rep, machine);
-    }
-  }
-  if (!rep && !firstManual) return json({ ok: false, error: "subscription not found" }, 404);
-
-  let nodesManual = firstManual;
-  if (!nodesManual && manualEmpty) nodesManual = legacyManualOf(rep, machine);
-  const nodes = nameOtterNodesForMachine(
-    nodesManual ? nodesFromManualRecord(nodesManual) : nodesFromReportRecord(rep),
-    machine,
-  );
-  return subResponse(nodes, request, { "x-machine": machine, "x-updated-at": (firstManual && firstManual.updated_at) || (rep && rep.updated_at) || "" });
+  const state = await loadMachineState(env, machine);
+  if (!state.rep && !state.manual) return json({ ok: false, error: "subscription not found" }, 404);
+  return subResponse(subscriptionNodes(state), request, { "x-machine": machine, "x-updated-at": state.updatedAt });
 }
 
 
@@ -2484,103 +2444,64 @@ function renameNodeForMachine(node, machine) {
 
 function disambiguateNodes(nodes) {
   const owners = new Map();
-  nodes.forEach((n) => {
-    const key = String(n.name || "").trim().toLowerCase();
-    if (!key) return;
-    if (!owners.has(key)) owners.set(key, new Set());
-    owners.get(key).add(String(n.machine || ""));
-  });
-  return nodes.map((n) => {
-    const key = String(n.name || "").trim().toLowerCase();
-    const set = owners.get(key);
-    // 只有“跨机器”撞名才加前缀；同一台机器自己的同名节点保持原样。
-    return set && set.size > 1 ? renameNodeForMachine(n, n.machine) : n;
-  });
+  let conflicts = false;
+  for (const node of nodes) {
+    const key = String(node.name || "").trim().toLowerCase();
+    if (!key) continue;
+    const owner = owners.get(key);
+    if (owner === undefined) owners.set(key, node.machine);
+    else if (owner !== null && owner !== node.machine) {
+      owners.set(key, null);
+      conflicts = true;
+    }
+  }
+  if (!conflicts) return;
+  for (let index = 0; index < nodes.length; index += 1) {
+    const node = nodes[index];
+    const key = String(node.name || "").trim().toLowerCase();
+    if (owners.get(key) === null) nodes[index] = renameNodeForMachine(node, node.machine);
+  }
 }
 
 async function getAll(env, token, request) {
-  if (!readTokens(env).length) return missingConfig("READ_TOKEN");
-  if (!isReaderToken(token, env)) return unauthorized();
+  const tokens = readTokens(env);
+  if (!tokens.length) return missingConfig("READ_TOKEN");
+  if (!anyTokenMatch(token, tokens)) return unauthorized();
   const index = await loadMachineIndex(env);
   if (!index) return json({ ok: false, error: "machine index pagination incomplete" }, 503);
   const order = index.order;
-  const rank = new Map(order.map((m, i) => [m, i]));
-  for (const machine of index.names) if (!rank.has(machine)) rank.set(machine, order.length + defaultMachineRank(machine));
 
   const rows = await mapLimit(index.names, 8, async (machine) => {
-    const manualKey = `manual:${machine}`;
-    const rawManual = index.manual.has(machine) ? await env.SUBS.get(manualKey, { type: "json" }) : null;
-    let firstManual = null;
-    let manualEmpty = false;
-    if (rawManual && Array.isArray(rawManual.nodes)) {
-      if (rawManual.nodes.length === 0) {
-        manualEmpty = true;
-        await env.SUBS.delete(manualKey);
-      } else {
-        firstManual = rawManual;
-      }
-    }
-    let rep = null;
-    if (!firstManual) {
-      rep = await loadReportWithIndex(env, machine, index);
-      if (!manualEmpty && !(rawManual && Array.isArray(rawManual.nodes))) {
-        firstManual = legacyManualOf(rep, machine);
-      }
-    }
-    let nodesManual = firstManual;
-    if (!nodesManual && manualEmpty) nodesManual = legacyManualOf(rep, machine);
-    const nodes = nameOtterNodesForMachine(
-      nodesManual ? nodesFromManualRecord(nodesManual) : nodesFromReportRecord(rep),
-      machine,
-    );
-    return { machine, manual: Boolean(firstManual), nodes };
+    const state = await loadMachineState(env, machine, { index });
+    return { machine, manual: Boolean(state.manual), nodes: subscriptionNodes(state) };
   });
 
   let manual = 0;
   const all = [];
   for (const row of rows) {
     if (row.manual) manual += 1;
-    for (const n of row.nodes) all.push({ ...n, machine: row.machine });
+    for (const node of row.nodes) {
+      node.machine = row.machine;
+      all.push(node);
+    }
   }
-  const renamed = disambiguateNodes(all);
-  renamed.sort((a, b) => {
-    const ar = rank.get(a.machine);
-    const br = rank.get(b.machine);
-    return ar - br || (Number(a._sort) || 0) - (Number(b._sort) || 0) || String(a.machine).localeCompare(String(b.machine)) || String(a.name).localeCompare(String(b.name));
-  });
-  return subResponse(renamed, request, { "x-machines": String(index.names.length), "x-nodes": String(renamed.length), "x-manual-machines": String(manual), "x-machine-order": order.join(",") });
+  if (rows.length > 1) disambiguateNodes(all);
+  return subResponse(all, request, { "x-machines": String(index.names.length), "x-nodes": String(all.length), "x-manual-machines": String(manual), "x-machine-order": order.join(",") });
 }
 
 /* ---------------- 管理 API ---------------- */
 
 async function getNodeConfig(env, machine) {
-  const [rawManual, rep] = await Promise.all([
-    env.SUBS.get(`manual:${machine}`, { type: "json" }),
-    loadReport(env, machine),
-  ]);
-  let firstManual = null;
-  let manualEmpty = false;
-  if (rawManual && Array.isArray(rawManual.nodes)) {
-    if (rawManual.nodes.length === 0) {
-      manualEmpty = true;
-      await env.SUBS.delete(`manual:${machine}`);
-    } else {
-      firstManual = rawManual;
-    }
-  } else {
-    firstManual = legacyManualOf(rep, machine);
-  }
-  let nodesManual = firstManual;
-  if (!nodesManual && manualEmpty) nodesManual = legacyManualOf(rep, machine);
+  const { manual, rep, updatedAt } = await loadMachineState(env, machine, { withReport: true });
   const nodes = nameOtterNodesForMachine(
-    nodesManual ? nodesFromManualRecord(nodesManual) : await nodesFromReportRecordWithIds(rep),
+    manual ? nodesFromManualRecord(manual) : await nodesFromReportRecordWithIds(rep),
     machine,
   );
   return json({
     ok: true,
     machine,
-    manual: Boolean(firstManual),
-    updated_at: (firstManual && firstManual.updated_at) || (rep && rep.updated_at) || "",
+    manual: Boolean(manual),
+    updated_at: updatedAt,
     has_report: Boolean(rep),
     nodes,
   });
@@ -2597,10 +2518,8 @@ async function putNodeConfig(request, env, machine) {
   // SW-03：可选的乐观并发检查（If-Match: <updated_at>）。未传 If-Match 时免查 KV。
   const ifMatch = request.headers.get("if-match") || "";
   if (ifMatch) {
-    const prevManual = await loadManual(env, machine);
-    if (prevManual && prevManual.updated_at && ifMatch !== prevManual.updated_at) {
-      return json({ ok: false, error: "version conflict", expected: prevManual.updated_at }, 409);
-    }
+    const expected = await currentNodeVersion(env, machine);
+    if (ifMatch !== expected) return json({ ok: false, error: "version conflict", expected }, 409);
   }
 
   const inputs = [];
@@ -2608,7 +2527,7 @@ async function putNodeConfig(request, env, machine) {
   for (const item of data.nodes) {
     if (!item || typeof item.link !== "string") return json({ ok: false, error: "each node needs link" }, 400);
     const link = item.link.trim();
-    if (!link || link.length > MAX_LINK || !cachedParseLink(link)) return json({ ok: false, error: "invalid node link: " + link.slice(0, 60) }, 400);
+    if (!link || link.length > MAX_LINK || !cachedParseLink(link)) return json({ ok: false, error: "invalid node link" }, 400);
     links.push(link);
     const name = typeof item.name === "string" ? item.name.trim() : "";
     if (!name.isWellFormed() || LINK_CONTROL_RE.test(name)) return json({ ok: false, error: "invalid node name" }, 400);
@@ -2644,36 +2563,20 @@ async function putNodeConfig(request, env, machine) {
 
 async function createMachine(env, machine) {
   if (!MACHINE_RE.test(machine)) return json({ ok: false, error: "invalid machine name" }, 400);
-  const [rep, rawManual, order] = await Promise.all([
-    loadReport(env, machine),
-    env.SUBS.get(`manual:${machine}`, { type: "json" }),
+  const [{ manual, rep }, order] = await Promise.all([
+    loadMachineState(env, machine, { withReport: true }),
     getMachineOrder(env),
   ]);
-  let firstManual = null;
-  let manualEmpty = false;
-  if (rawManual && Array.isArray(rawManual.nodes)) {
-    if (rawManual.nodes.length === 0) {
-      manualEmpty = true;
-      await env.SUBS.delete(`manual:${machine}`);
-    } else {
-      firstManual = rawManual;
-    }
-  } else {
-    firstManual = legacyManualOf(rep, machine);
-  }
-  // 只登记机器，不写空 manual：空 manual 会遮蔽后续上报（nodesOf 手工优先）。
   if (!order.includes(machine)) {
     order.push(machine);
     await env.SUBS.put("meta:machine_order", JSON.stringify(order));
   }
-  let nodesManual = firstManual;
-  if (!nodesManual && manualEmpty) nodesManual = legacyManualOf(rep, machine);
-  const nodeCount = nodesManual ? nodesManual.nodes.length : countReportNodes(rep);
+  const nodeCount = manual ? manual.nodes.length : countReportNodes(rep);
   return json({
     ok: true,
     machine,
-    created: !rep && !firstManual,
-    manual: Boolean(firstManual),
+    created: !rep && !manual,
+    manual: Boolean(manual),
     has_report: Boolean(rep),
     nodes: nodeCount,
     machine_order: order,
@@ -2725,64 +2628,22 @@ async function listMachines(env) {
   const index = await loadMachineIndex(env, { tokenhash: true });
   if (!index) return json({ ok: false, error: "machine index pagination incomplete" }, 503);
   const order = index.order;
-  const rank = new Map(order.map((m, i) => [m, i]));
-  for (const machine of index.names) if (!rank.has(machine)) rank.set(machine, order.length + defaultMachineRank(machine));
 
   const machines = await mapLimit(index.names, 8, async (machine) => {
-    const manualPromise = index.manual.has(machine)
-      ? env.SUBS.get(`manual:${machine}`, { type: "json" })
-      : Promise.resolve(null);
-    let reportPromise;
-    if (index.report.has(machine)) {
-      reportPromise = env.SUBS.get(`report:${machine}`, { type: "json" });
-    } else if (index.sub.has(machine)) {
-      reportPromise = env.SUBS.get(`sub:${machine}`, { type: "json" });
-    } else {
-      reportPromise = Promise.resolve(null);
-    }
-    const [rawManual, reportRaw] = await Promise.all([manualPromise, reportPromise]);
-
-    let rep = null;
-    if (reportRaw) {
-      rep = index.report.has(machine) ? reportRaw : legacyFromSub(machine, reportRaw);
-    } else if (index.report.has(machine) && index.sub.has(machine)) {
-      const subRaw = await env.SUBS.get(`sub:${machine}`, { type: "json" });
-      rep = legacyFromSub(machine, subRaw);
-    }
-
-    let firstManual = null;
-    let manualEmpty = false;
-    if (rawManual && Array.isArray(rawManual.nodes)) {
-      if (rawManual.nodes.length === 0) {
-        manualEmpty = true;
-        await env.SUBS.delete(`manual:${machine}`);
-      } else {
-        firstManual = rawManual;
-      }
-    } else {
-      firstManual = legacyManualOf(rep, machine);
-    }
-
-    let nodesManual = firstManual;
-    if (!nodesManual && manualEmpty) nodesManual = legacyManualOf(rep, machine);
-    const nodeCount = nodesManual ? nodesManual.nodes.length : countReportNodes(rep);
+    const { manual, rep, updatedAt } = await loadMachineState(env, machine, { index, withReport: true });
+    const nodeCount = manual ? manual.nodes.length : countReportNodes(rep);
 
     return {
       machine,
       bytes: (rep && rep.bytes) || 0,
-      updated_at: (firstManual && firstManual.updated_at) || (rep && rep.updated_at) || "",
+      updated_at: updatedAt,
       hash: (rep && rep.hash) || "",
-      manual: Boolean(firstManual),
+      manual: Boolean(manual),
       has_token: Boolean(index.token && index.token.has(machine)),
       nodes: nodeCount,
     };
   });
 
-  machines.sort((a, b) => {
-    const ar = rank.get(a.machine);
-    const br = rank.get(b.machine);
-    return ar - br || a.machine.localeCompare(b.machine);
-  });
   return json({ ok: true, count: machines.length, machines, machine_order: order });
 }
 
@@ -2924,11 +2785,12 @@ async function normalizeNodes(links, previous, inputs, options = {}) {
     const name = input.name || old.name || parsed.name;
     out.push({ name, link, protocol: parsed.kind, order: out.length });
   }
-  if (includeIds) {
-    // Bound concurrent WebCrypto work; serial awaits dominated 500-node saves.
-    await mapLimit(out, 8, async (node) => { node.id = (await sha256Hex(node.link)).slice(0, 16); });
-  }
+  if (includeIds) await assignNodeIds(out);
   return out;
+}
+
+async function assignNodeIds(nodes) {
+  await mapLimit(nodes, 8, async (node) => { node.id = (await sha256Hex(node.link)).slice(0, 16); });
 }
 
 function splitLinks(text) {
@@ -2960,7 +2822,8 @@ function parseSnellLine(line) {
   const version = Number(opts.version || 5);
   if (!Number.isInteger(version) || version < 1 || version > 6) return null;
   const name = m[1].trim();
-  return { kind: "snell", server, port, psk, version, name: name || `Snell-${server}:${port}`, insecure: false, pin: "", unsupportedOptions: Boolean(opts.obfs && opts.obfs !== "none") };
+  const tfo = /^(?:true|false|1|0)$/i.test(opts.tfo) ? /^(?:true|1)$/i.test(opts.tfo) : undefined;
+  return { kind: "snell", server, port, psk, version, tfo, name: name || `Snell-${server}:${port}`, insecure: false, pin: "", unsupportedOptions: Boolean(opts.obfs && opts.obfs !== "none") };
 }
 
 function safeDecode(value) {
@@ -3369,6 +3232,7 @@ function toClash(nodes, caps, opts) {
     if (p.kind === "snell") {
       lines.push(`    psk: ${yamlString(p.psk)}`);
       lines.push(`    version: ${p.version}`);
+      if (p.tfo !== undefined) lines.push(`    tfo: ${p.tfo}`);
     } else if (p.kind === "vless") {
       lines.push(`    uuid: ${yamlString(p.uuid)}`);
       if (p.packetEncoding) lines.push(`    packet-encoding: ${yamlString(p.packetEncoding === "packet" ? "packetaddr" : p.packetEncoding)}`);
@@ -3514,6 +3378,7 @@ function toSingbox(nodes, caps) {
         server_port: p.port,
         psk: p.psk,
         version: p.version === 6 ? 6 : 4,
+        tcp_fast_open: p.tfo,
       });
       continue;
     }
@@ -3602,8 +3467,8 @@ async function readLimitedText(request, limit, signal) {
   const cancel = () => { reader.cancel().catch(() => {}); };
   signal?.addEventListener("abort", cancel, { once: true });
   const decoder = new TextDecoder();
+  const chunks = [];
   let size = 0;
-  let text = "";
   try {
     for (;;) {
       const { done, value } = await reader.read();
@@ -3614,10 +3479,12 @@ async function readLimitedText(request, limit, signal) {
         cancel();
         return { text: "", tooLarge: true };
       }
-      // Decode incrementally rather than retaining every binary chunk as well.
-      text += decoder.decode(value, { stream: true });
+      // Decode incrementally into chunks and join once: avoids quadratic string
+      // growth for large multi-chunk bodies while retaining no binary buffers.
+      chunks.push(decoder.decode(value, { stream: true }));
     }
-    return { text: text + decoder.decode(), tooLarge: false };
+    chunks.push(decoder.decode());
+    return { text: chunks.join(""), tooLarge: false };
   } catch (error) {
     cancel();
     throw error;
@@ -3650,12 +3517,14 @@ async function sha256Hex(text) {
 }
 function decodeBase64(text) {
   const binary = atob(text);
+  if (!/[^\x00-\x7f]/.test(binary)) return binary;
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
   return TEXT_DECODER.decode(bytes);
 }
 function encodeBase64(text) {
   if (!text) return "";
+  if (!/[^\x00-\x7f]/.test(text)) return btoa(text);
   const bytes = TEXT_ENCODER.encode(text);
   let out = "";
   for (let i = 0; i < bytes.length; i += B64_CHUNK) {

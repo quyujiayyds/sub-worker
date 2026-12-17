@@ -4,6 +4,8 @@
 
 > 解决临时隧道（如 `*.trycloudflare.com`）重启后域名变化、多机节点分散、以及不同代理客户端格式不兼容的问题。
 
+**v2.3.4** 增加未捕获 KV/请求异常的固定 JSON 500 兜底，修复 API v2 列表在损坏或跨 key 记录下整页 500 的问题，并收紧 v2 节点名称的 Unicode 行分隔符校验。减少认证热路径重复解析、流式请求体分块拼接开销与清空上报时的空串摘要。详见 [升级说明与本地基准](./UPGRADE-v2.3.4.md)。
+
 **v2.3.2：** 按客户端 `User-Agent` 精确门控 Otter 协议节点下发——仅当 UA 为 **OTTO X**（如 `OTTO/0.1.1 (clash-meta)`、`OTTO X`、`OTTO-X`）时在订阅中完整下发 Otter 节点，其他代理客户端在 `clash` / `singbox` / `base64` / `links` 所有格式下默认自动过滤 Otter 节点（仍支持 `?otter=1` / `?otter=0` 显式调试覆盖）；同时完成多轮协议边界修复与 Worker 热路径性能优化。升级说明见 [UPGRADE-v2.3.2.md](./UPGRADE-v2.3.2.md)。
 
 **v2.3.1：** Otter 节点在单机订阅、聚合订阅与 WebUI 中统一使用机器名生成标签，并同步更新分享链接片段。v2.3.0 同时修复 Manager 的 pcs 证书指纹与 Otter-only 订阅，兼容下划线机器名，补全 IPv6/XUDP，增加零 KV 能力查询和显式清空自动报告。升级说明见 [UPGRADE-v2.3.1.md](./UPGRADE-v2.3.1.md)。
@@ -17,7 +19,7 @@
   - **一次分页索引扫描**：避免按不同前缀重复扫描；数据超过一页时继续分页，超过安全上限或缺少 cursor 返回 503，避免发布不完整聚合结果；
   - **按索引精准读取 + 限流并发**：仅读取实际存在的 key，跳过缺失记录与已手动覆盖机器的 `report:`，并以并发上限 8 拉取；
   - **内容去重与空写跳过**：上报按 SHA-256 去重、机器顺序未变化跳过写入、静态上报密钥免查 KV；
-  - **减少重复计算**：读路径与列表计数跳过逐节点 SHA-256，解析缓存不可变，使用 O(1) LRU 淘汰，同时限制 2048 条和 512 Ki 个 key 字符，使用分块 Base64 编解码与最多 8 路并发节点 ID 计算；无需新增运行时依赖。
+  - **减少重复计算** 订阅读取与列表计数跳过逐节点 SHA-256，解析缓存不可变，最多保留 2048 条和 512 Ki 个 key 字符。纯 ASCII 直接编解码 Base64，Unicode 保留 UTF-8 转换与分块编码。管理接口最多并发计算 8 个节点 ID。
 - **现代化高速 WebUI（v2.2.0）**：
   - 主从双栏工作台，支持浅色 / 深色 / 跟随系统三态主题与移动端自适应；
   - 节点内存缓存秒切、本地增量状态更新（保存/新增/删除/重置不再全量重拉机器列表）、事件委托与就地 DOM 排序，彻底告别卡顿；
@@ -183,6 +185,7 @@ pnpm exec wrangler deploy
 - **证书指纹**：识别 Manager 的 `pcs` 和 `pinSHA256`，只接受完整证书 SHA-256，Clash 输出 `fingerprint`；非法或冲突值明确拒绝转换，不丢失 pin，也不自动改为跳过验证。
 - **不兼容节点处理**：当前转换器不输出 `xhttp` 等无法表示的传输，也不向基线 sing-box 1.14 输出证书指纹字段；仅跳过该节点并在响应头返回 `X-Unsupported-Nodes: <数量>`。整份订阅没有可表达节点且存在真实转换错误时返回 `501`；已内嵌的 Otter 邀请计入可表达内容，仅按策略隐藏 Otter 不触发 Clash 的 `501`。错误响应同样保留订阅元信息、`no-store` 与 `Vary`。
 - **默认排序**：
+  - 显式机器顺序优先，同一地区内的未排序机器按机器名分组，每台机器的节点连续输出。
   - 机器：`HK → KR → JP → SG → 其他亚洲 → US → DE → 其他欧洲 → 其他美洲 → 其他`（内置完整 ISO 3166-1 国家码与常见城市别名）；
   - 节点：`Reality → AnyTLS → Argo WS → CDN WS → HY2 → TUIC → SOCKS5 → Trojan → Snell → 其他`；
   - 跨机器同名节点自动加机器前缀防撞名，同一客户端下重名节点自动追加 ` (2)` 后缀保证配置合法。
@@ -246,12 +249,15 @@ python3 scripts/report.py \
 
 ## 本地开发与验证
 
+推荐使用与 CI 一致的 Node.js 24 和 pnpm 12.21.0。Ubuntu 24.04 默认的 Node.js 18 缺少本项目测试所需的 Web Crypto、字符串和模拟计时器 API。生产运行时为 Cloudflare Workers。
+
 ```bash
-pnpm install
-pnpm test                 # 全部 Node 内置测试（含 KV 预算、缓存隔离与转换回归）
+pnpm install --frozen-lockfile
 pnpm run build:single     # 使用 esbuild 打包 worker.single.js 与 dist/build-manifest.json
+pnpm test                 # 全部 Node 内置测试（含 KV 预算、缓存隔离与转换回归）
 pnpm run verify:runtime   # 在本机 Miniflare / workerd 中做端到端运行时验证
 pnpm run check            # Wrangler dry-run 检查
+node scripts/benchmark-aggregate.mjs
 pnpm dev --local --var ADMIN_TOKEN:admin-token --var READ_TOKEN:read-token
 ```
 
@@ -264,6 +270,7 @@ src/
   pipeline.js           纯函数节点流水线引擎（filter / rename / sort / dedupe）
   source-fetch.js       受限远程来源抓取（域名白名单、超时与字节限额）
 scripts/
+  benchmark-aggregate.mjs   对比本地单文件版本的订阅生成耗时和 KV 读取次数
   build-single.mjs      生成可粘贴至 Dashboard 的 worker.single.js
   verify-runtime.mjs    本地 workerd / Miniflare 集成验证脚本
   report.py             多机订阅自动上报脚本
@@ -271,6 +278,7 @@ test/                   v1 兼容、KV 预算、流水线、远程抓取、v2 �
 worker.single.js        自包含单文件部署产物
 wrangler.toml           Wrangler 配置模板
 UPGRADE-v2.1.0.md       API v2 升级、能力边界与回滚文档
+UPGRADE-v2.3.4.md       当前版本的升级、回滚与基准说明
 ```
 
 ## License

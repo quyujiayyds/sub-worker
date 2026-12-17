@@ -329,3 +329,27 @@ test("invalid legacy machine links are rejected before operators without alterin
   assert.equal(env.SUBS.map.get("manual:old"), legacy);
 });
 
+test("v2 list skips corrupt, foreign-key, malformed and deleted records without failing the page", async () => {
+  const env = makeEnv();
+  const good = await createSource(env, { name: "Good", type: "inline", nodes: [LINK] });
+  const pipeline = (await (await request(env, "POST", "/api/v2/pipelines", { name: "Pipe", source_ids: [good.id], operators: [] })).json()).pipeline;
+  const bad = "11111111-1111-4111-8111-111111111111";
+  const foreign = "22222222-2222-4222-8222-222222222222";
+  const other = "33333333-3333-4333-8333-333333333333";
+  const deleted = "44444444-4444-4444-8444-444444444444";
+  const now = "2026-01-01T00:00:00.000Z";
+  await env.SUBS.put("sw2:source:" + bad, JSON.stringify({ schema_version: 1, id: bad, name: "Bad nodes", type: "inline", nodes: null, created_at: now, updated_at: now }));
+  await env.SUBS.put("sw2:source:" + foreign, JSON.stringify({ schema_version: 1, id: other, name: "Foreign", type: "inline", nodes: [LINK], created_at: now, updated_at: now }));
+  await env.SUBS.put("sw2:source:" + deleted, JSON.stringify({ schema_version: 1, id: deleted, name: "Deleted", type: "inline", nodes: [LINK], deleted_at: now }));
+  await env.SUBS.put("sw2:source:" + other, JSON.stringify({ schema_version: 1, id: other, name: "Bad URL", type: "remote", url: 42, created_at: now, updated_at: now }));
+  await env.SUBS.put("sw2:pipeline:" + bad, JSON.stringify({ schema_version: 1, id: bad, name: "Broken", source_ids: "bad", operators: [], created_at: now, updated_at: now }));
+  const sources = await request(env, "GET", "/api/v2/sources?limit=50");
+  assert.equal(sources.status, 200);
+  assert.deepEqual((await json(sources)).items.map((item) => item.id), [good.id]);
+  const pipelines = await request(env, "GET", "/api/v2/pipelines?limit=50");
+  assert.equal(pipelines.status, 200);
+  assert.deepEqual((await json(pipelines)).items.map((item) => item.id), [pipeline.id]);
+  const response = await request(env, "POST", "/api/v2/sources", { name: "Line sep", type: "inline", nodes: [LINK.replace("#Alpha", "#A%E2%80%A8B")] });
+  assert.equal(response.status, 422);
+  assert.equal((await json(response)).error, "invalid_node_name");
+});

@@ -222,6 +222,78 @@ for (const [entry, worker] of [["source", source], ["single", bundled]]) {
     assert.equal(env.SUBS.puts, puts);
   });
 
+  check("If-Match follows the visible snapshot across reports, overrides and deletion", async () => {
+    const env = makeEnv();
+    const save = (version) => call(env, "PUT", "/api/v1/nodes/edit", JSON.stringify({ nodes: [{ link: ordinary }] }), ADMIN, { "if-match": version });
+    for (const prefix of ["sub", "report"]) {
+      await env.SUBS.put(prefix + ":edit", JSON.stringify({ content: b64(ordinary), updated_at: prefix }));
+      const stale = await save("earlier");
+      assert.equal(stale.status, 409);
+      assert.equal((await stale.json()).expected, prefix);
+      assert.equal(env.SUBS.map.has("manual:edit"), false);
+    }
+    const saved = await save("report");
+    assert.equal(saved.status, 200);
+    const { updated_at } = await saved.json();
+    await env.SUBS.put("report:edit", JSON.stringify({ content: b64(ordinary), updated_at: "newer" }));
+    assert.equal((await save(updated_at)).status, 200);
+    await call(env, "DELETE", "/api/v1/machines/edit", undefined, ADMIN);
+    assert.equal((await save(updated_at)).status, 409);
+    assert.equal(env.SUBS.map.has("manual:edit"), false);
+  });
+
+  check("stale empty overrides never hide a legacy manual record during read, report or clear", async () => {
+    for (const action of ["list", "nodes", "register", "all", "report", "clear"]) {
+      const env = makeEnv();
+      const legacy = { machine: "legacy", manual: true, nodes: [{ link: ordinary, name: "Legacy" }], updated_at: "original" };
+      await env.SUBS.put("sub:legacy", JSON.stringify(legacy));
+      await env.SUBS.put("manual:legacy", JSON.stringify({ nodes: [] }));
+      if (action === "list") {
+        const list = await (await call(env, "GET", "/api/v1/machines", undefined, ADMIN)).json();
+        assert.equal(list.machines[0].manual, true);
+      } else if (action === "all") {
+        assert.equal((await sub(env, "all", "format=links")).headers.get("x-manual-machines"), "1");
+      } else {
+        const response = action === "report" ? await post(env, "legacy", [ordinary.replace("#Ordinary", "#New")])
+          : action === "clear" ? await call(env, "DELETE", "/api/v1/report/legacy", undefined, REPORT)
+          : action === "register" ? await call(env, "POST", "/api/v1/machines/legacy", undefined, ADMIN)
+          : await call(env, "GET", "/api/v1/nodes/legacy", undefined, ADMIN);
+        assert.equal((await response.json()).manual, true, action);
+      }
+      assert.equal(await (await sub(env, "legacy", "format=links")).text(), ordinary + "\n", action);
+      assert.equal(env.SUBS.map.get("sub:legacy"), JSON.stringify(legacy));
+    }
+  });
+
+  check("aggregate groups same-region machines like the machine list, preserving protocol order", async () => {
+    const env = makeEnv();
+    for (const machine of ["hk-02", "hk-01", "sg"]) {
+      const slow = "trojan://test@192.0.2.7:443#Second";
+      const fast = ordinary.replace("#Ordinary", "#First");
+      await post(env, machine, [slow, fast, fast]);
+    }
+    const list = await (await call(env, "GET", "/api/v1/machines", undefined, ADMIN)).json();
+    const expected = list.machines.flatMap(({ machine }) => [machine.toUpperCase() + "-First", machine.toUpperCase() + "-Second"]);
+    const aggregate = await sub(env, "all", "format=links");
+    assert.equal(aggregate.headers.get("x-nodes"), "6");
+    assert.deepEqual((await aggregate.text()).trim().split("\n").map((line) => line.split("#")[1]), expected);
+    assert.equal(await (await sub(env, "hk-01", "format=links")).text(), ordinary.replace("#Ordinary", "#First") + "\ntrojan://test@192.0.2.7:443#Second\n");
+  });
+
+  check("Snell carries explicit TCP Fast Open to both compatible clients only", async () => {
+    const env = makeEnv();
+    const link = fixture("Mihomo-Manager", "snell");
+    for (const option of ["tfo=true", "tfo=false", ""]) {
+      const raw = link.replace(", tfo=true", option ? ", " + option : "");
+      await post(env, "snell", [raw]);
+      const yaml = await (await sub(env, "snell", "format=clash&snell=all")).text();
+      const { outbounds } = await (await sub(env, "snell", "format=singbox&snell=all")).json();
+      assert.equal(yaml.match(/^    tfo: (true|false)$/m)?.[1], option ? option.slice(4) : undefined);
+      assert.equal(outbounds[0].tcp_fast_open, option ? option === "tfo=true" : undefined);
+      assert.equal(await (await sub(env, "snell", "format=links")).text(), raw + "\n");
+    }
+  });
+
   check("incomplete pagination returns 503 rather than a successful partial subscription", async () => {
     const env = makeEnv();
     env.SUBS.list = async () => { env.SUBS.lists++; return { keys: [], list_complete: false, cursor: "more" }; };

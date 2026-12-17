@@ -61,7 +61,7 @@ function id(value) {
   return value;
 }
 function validName(value) {
-  return typeof value === "string" && value.length <= 256 && !/[\x00-\x1f\x7f]/.test(value) && value.isWellFormed();
+  return typeof value === "string" && value.length <= 256 && !/[\x00-\x1f\x7f\u0085\u{2028}\u{2029}]/u.test(value) && value.isWellFormed();
 }
 function validLink(value) {
   if (typeof value !== "string" || !value || value.length > MAX_LINK || !value.isWellFormed() || /[\x00-\x08\x0a-\x1f\x7f\u0085\u{2028}\u{2029}]/u.test(value)) return false;
@@ -96,10 +96,25 @@ async function put(kv, kind, record, opts) {
 function metadata(record) {
   // Deliberate whitelist: no URL, inline links, node credentials, headers or secret env.
   const out = { id: record.id, name: record.name, type: record.type, schema_version: SCHEMA, created_at: record.created_at, updated_at: record.updated_at };
-  if (record.type === "inline") out.node_count = record.nodes.length;
+  if (record.type === "inline") out.node_count = Array.isArray(record.nodes) ? record.nodes.length : 0;
   if (record.type === "machine") out.machine = record.machine;
   if (record.source_ids) { out.source_ids = record.source_ids; out.operators = record.operators; }
   return out;
+}
+function listable(record, kind, keyId) {
+  // Skip stale/corrupt entries rather than failing the whole page or throwing
+  // while deriving metadata; records from another key/kind must never be listed.
+  if (!ID_RE.test(keyId)) return false;
+  if (!record || typeof record !== "object" || Array.isArray(record)) return false;
+  if (record.deleted_at || record.schema_version !== SCHEMA || record.id !== keyId) return false;
+  if (kind === "source") {
+    if (record.type === "inline") return Array.isArray(record.nodes);
+    if (record.type === "machine") return typeof record.machine === "string";
+    if (record.type === "remote") return typeof record.url === "string";
+    return false;
+  }
+  if (kind === "pipeline") return Array.isArray(record.source_ids) && Array.isArray(record.operators);
+  return false;
 }
 async function list(kv, kind, url) {
   const rawLimit = url.searchParams.get("limit") || "25";
@@ -107,9 +122,16 @@ async function list(kv, kind, url) {
   const cursor = url.searchParams.get("cursor") || undefined;
   if (cursor && cursor.length > 2048) fail(400, "invalid_cursor");
   // Bound each request to one KV page; do not enumerate all tenant records.
-  const page = await kv.list({ prefix: PREFIX + kind + ":", limit: Number(rawLimit), ...(cursor ? { cursor } : {}) });
+  const prefix = PREFIX + kind + ":";
+  const page = await kv.list({ prefix, limit: Number(rawLimit), ...(cursor ? { cursor } : {}) });
   const records = await mapLimit(page.keys, 8, (key) => kv.get(key.name, { type: "json" }));
-  const items = records.filter((r) => r && r.schema_version === SCHEMA && !r.deleted_at).map(metadata);
+  const items = [];
+  for (let i = 0; i < records.length; i += 1) {
+    const keyName = page.keys[i] && page.keys[i].name;
+    if (typeof keyName !== "string" || !keyName.startsWith(prefix)) continue;
+    const keyId = keyName.slice(prefix.length);
+    if (listable(records[i], kind, keyId)) items.push(metadata(records[i]));
+  }
   return reply({ ok: true, items, cursor: page.list_complete ? null : page.cursor, consistency: "eventual" });
 }
 async function normalizeInput(value, deps) {
